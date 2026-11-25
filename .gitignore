@@ -1,0 +1,3 @@
+/target
+**/*.vortex
+!tests/**/*.vortex
