@@ -176,6 +176,174 @@ async fn publishes_iceberg_metadata_and_a_column_catalog() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_op_scan_rebuilds_current_json_from_the_version_hint() {
+    let dir = scratch_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let url = format!("file://{}", dir.display());
+    write_vortex(
+        &dir.join("a.vortex"),
+        &[1, 2],
+        &[Some("a"), Some("b")],
+        &[Some(1.0), Some(2.0)],
+    )
+    .await;
+    let first = vxcat::scan(options(&url)).await.unwrap();
+    assert!(first.committed, "skipped: {:?}", first.skipped);
+    let hint = std::fs::read_to_string(dir.join("metadata/version-hint.text")).unwrap();
+    let version: i64 = hint.trim().parse().unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(format!("metadata/v{version}.metadata.json"))).unwrap(),
+    )
+    .unwrap();
+    let snapshot = metadata["current-snapshot-id"].clone();
+
+    std::fs::remove_file(dir.join("catalog/current.json")).unwrap();
+    let restored = vxcat::scan(options(&url)).await.unwrap();
+    assert!(!restored.committed);
+    let current = read_current(&dir);
+    assert_eq!(current["snapshot_id"], snapshot);
+    assert_eq!(current["metadata_version"], version);
+    assert!(
+        dir.join(current["catalog_parquet"].as_str().unwrap())
+            .is_file()
+    );
+
+    std::fs::write(
+        dir.join("catalog/current.json"),
+        r#"{"vxcat":1,"snapshot_id":1,"metadata_version":0}"#,
+    )
+    .unwrap();
+    let repaired = vxcat::scan(options(&url)).await.unwrap();
+    assert!(!repaired.committed);
+    let current = read_current(&dir);
+    assert_eq!(current["snapshot_id"], snapshot);
+    assert_eq!(current["metadata_version"], version);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn read_current(dir: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(dir.join("catalog/current.json")).unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn integer_partition_summary_keeps_numeric_order() {
+    let dir = scratch_dir();
+    std::fs::create_dir_all(dir.join("id=-1")).unwrap();
+    std::fs::create_dir_all(dir.join("id=1")).unwrap();
+    let url = format!("file://{}", dir.display());
+    write_vortex(
+        &dir.join("id=-1/a.vortex"),
+        &[-1],
+        &[Some("a")],
+        &[Some(1.0)],
+    )
+    .await;
+    write_vortex(&dir.join("id=1/b.vortex"), &[1], &[Some("b")], &[Some(2.0)]).await;
+    let report = vxcat::scan(options(&url)).await.unwrap();
+    assert!(report.committed, "skipped: {:?}", report.skipped);
+
+    let (lower_bytes, upper_bytes) = manifest_list_bounds(&dir);
+    let lower = le_i64(&lower_bytes);
+    let upper = le_i64(&upper_bytes);
+    assert!(
+        lower <= -1 && upper >= 1,
+        "partition summary lower {lower} upper {upper}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decimal_hive_partition_keeps_its_value_and_row_count() {
+    let dir = scratch_dir();
+    std::fs::create_dir_all(dir.join("n=1")).unwrap();
+    std::fs::create_dir_all(dir.join("n=-1")).unwrap();
+    let url = format!("file://{}", dir.display());
+    write_u64(&dir.join("n=1/a.vortex"), &[1, 2]).await;
+    write_u64(&dir.join("n=-1/b.vortex"), &[3]).await;
+
+    let report = vxcat::scan(options(&url)).await.unwrap();
+    assert!(report.committed, "skipped: {:?}", report.skipped);
+    let entries = manifest_entries(&dir);
+    assert_eq!(entries.len(), 2);
+    for (suffix, rows, partition_value) in [("n=1/", 2, 1i128), ("n=-1/", 1, -1)] {
+        let entry = entries
+            .iter()
+            .find(|entry| record_str(entry, "file_path").contains(suffix))
+            .unwrap();
+        assert_eq!(record_i64(entry, "record_count"), rows);
+        let partition = unwrap_union(record_field(record_field(entry, "partition"), "n"));
+        let raw = match partition {
+            Value::Decimal(decimal) => Vec::<u8>::try_from(decimal).unwrap(),
+            Value::Fixed(_, bytes) => bytes.clone(),
+            other => panic!("partition is {other:?}"),
+        };
+        assert_eq!(raw.len(), 9, "decimal(20, 0) is a 9-byte fixed");
+        assert_eq!(signed_be(&raw), partition_value);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn write_u64(path: &Path, values: &[u64]) {
+    let session = VortexSession::default();
+    let array = StructArray::from_fields(&[(
+        "n",
+        PrimitiveArray::from_iter(values.iter().copied()).into_array(),
+    )])
+    .unwrap()
+    .into_array();
+    let mut bytes = ByteBufferMut::empty();
+    session
+        .write_options()
+        .write(&mut bytes, array.to_array_stream())
+        .await
+        .unwrap();
+    std::fs::write(path, bytes.freeze().as_ref()).unwrap();
+}
+
+fn signed_be(bytes: &[u8]) -> i128 {
+    let mut buf = [0u8; 16];
+    let start = buf.len() - bytes.len();
+    if bytes.first().is_some_and(|byte| byte & 0x80 != 0) {
+        buf.fill(0xFF);
+    }
+    buf[start..].copy_from_slice(bytes);
+    i128::from_be_bytes(buf)
+}
+
+fn manifest_list_bounds(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+    let path = std::fs::read_dir(dir.join("metadata"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .find(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("snap-") && name.ends_with(".avro")
+        })
+        .unwrap();
+    let entry = Reader::new(std::fs::File::open(path.path()).unwrap())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let partitions = unwrap_union(record_field(&entry, "partitions"));
+    let Value::Array(rows) = partitions else {
+        panic!("partitions are {partitions:?}");
+    };
+    let row = &rows[0];
+    (
+        bound_bytes(record_field(row, "lower_bound")),
+        bound_bytes(record_field(row, "upper_bound")),
+    )
+}
+
+fn bound_bytes(value: &Value) -> Vec<u8> {
+    match unwrap_union(value) {
+        Value::Bytes(bytes) => bytes.clone(),
+        other => panic!("bound is {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn type_conflict_skips_the_file_and_keeps_the_table() {
     let dir = scratch_dir();
     std::fs::create_dir_all(&dir).unwrap();

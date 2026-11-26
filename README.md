@@ -112,7 +112,7 @@ sequenceDiagram
 
 Immutable files are written first. `metadata/vN.metadata.json` uses create-if-absent and bumps `N` when the name exists, up to 8 times. `version-hint.text` is then swapped with `PutMode::Update` on the previous etag, or created if it is absent. A store that returns `NotImplemented` for conditional update, including `file://`, gets an unconditional put, so concurrent writers are not detected there. `current.json` is last; a failure there is ignored and repaired on the next no-op scan. A crash before the hint moves leaves orphan immutable files and the previous commit intact.
 
-The snapshot id is `updated_ms * 1024 + 10 random bits`, at least 1. The operation is `append` when nothing was replaced or deleted, and `overwrite` otherwise. Snapshot history is capped at 100. A conflict reloads and retries the whole prepare up to 4 times.
+The snapshot id is `updated_ms * 1024 + 10 random bits`, at least 1. An id that is already in the snapshot log is not reused. The operation is `append` when nothing was replaced or deleted, and `overwrite` otherwise. Snapshot history is capped at 100. A conflict reloads and retries the whole prepare up to 4 times.
 
 Table properties on each commit:
 

@@ -68,8 +68,11 @@ pub async fn scan(options: ScanOptions) -> Result<ScanReport> {
         let state = load_table(&table).await?;
         let prepared = prepare(&source, &state, &session, &options).await?;
         if prepared.fresh.is_empty() && prepared.deleted.is_empty() {
-            repair_pointer(&table, &prepared).await?;
-            return Ok(report_from(&table, &prepared, false, None));
+            match repair_pointer(&table, &prepared).await {
+                Ok(()) => return Ok(report_from(&table, &prepared, false, None)),
+                Err(Error::Conflict) => continue,
+                Err(err) => return Err(err),
+            }
         }
         match commit(&table, &session, prepared).await {
             Ok(report) => return Ok(report),
@@ -339,7 +342,13 @@ async fn commit(
     mut prepared: Prepared,
 ) -> Result<ScanReport> {
     let updated_ms = chrono::Utc::now().timestamp_millis();
-    let snapshot_id = snapshot_id(updated_ms);
+    let taken = prepared
+        .state
+        .snapshots
+        .iter()
+        .filter_map(|snapshot| snapshot.get("snapshot-id").and_then(Value::as_i64))
+        .collect::<HashSet<_>>();
+    let snapshot_id = snapshot_id(updated_ms, &taken);
     let sequence = prepared.state.last_sequence + 1;
     for file in &mut prepared.files {
         if file.added_snapshot_id == 0 {
@@ -561,17 +570,37 @@ async fn repair_pointer(table: &StoreRoot, prepared: &Prepared) -> Result<()> {
     let Some(snapshot) = prepared.state.snapshots.last() else {
         return Ok(());
     };
-    let snapshot_id = snapshot
-        .get("snapshot-id")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let Some(current) = table.get("catalog/current.json").await? else {
+    let Some(snapshot_id) = snapshot.get("snapshot-id").and_then(Value::as_i64) else {
+        return Err(Error::msg("current snapshot is missing snapshot-id"));
+    };
+    // The hint is the commit. Re-read it so a scan that loaded an older
+    // table does not publish that older snapshot as current.json.
+    let Some(hint) = table.get("metadata/version-hint.text").await? else {
         return Ok(());
     };
-    let parsed: Value = serde_json::from_slice(&current.bytes).unwrap_or(Value::Null);
-    if parsed.get("snapshot_id").and_then(Value::as_i64) == Some(snapshot_id) {
-        return Ok(());
+    let disk_version: i32 = std::str::from_utf8(&hint.bytes)
+        .map_err(|_| Error::msg("version-hint.text is not utf-8"))?
+        .trim()
+        .parse()
+        .map_err(|_| Error::msg("version-hint.text is not an integer"))?;
+    if disk_version != prepared.state.version {
+        return Err(Error::Conflict);
     }
+    let current = table.get("catalog/current.json").await?;
+    let (present, e_tag) = match &current {
+        Some(got) => {
+            let parsed: Value = serde_json::from_slice(&got.bytes).unwrap_or(Value::Null);
+            let same_snapshot =
+                parsed.get("snapshot_id").and_then(Value::as_i64) == Some(snapshot_id);
+            let same_version = parsed.get("metadata_version").and_then(Value::as_i64)
+                == Some(i64::from(prepared.state.version));
+            if same_snapshot && same_version {
+                return Ok(());
+            }
+            (true, got.e_tag.clone())
+        }
+        None => (false, None),
+    };
     let files_rel = prepared
         .state
         .properties
@@ -602,13 +631,14 @@ async fn repair_pointer(table: &StoreRoot, prepared: &Prepared) -> Result<()> {
         prepared.state.files.len(),
         chrono::Utc::now().timestamp_millis(),
     );
-    table
-        .put(
-            "catalog/current.json",
-            serde_json::to_vec_pretty(&document)?,
-        )
-        .await?;
-    Ok(())
+    publish_pointer(
+        table,
+        "catalog/current.json",
+        serde_json::to_vec_pretty(&document)?,
+        present,
+        e_tag,
+    )
+    .await
 }
 
 fn report_from(
@@ -658,7 +688,36 @@ fn under_source(file_path: &str, source_url: &str) -> bool {
     file_path.starts_with(&(source_url.trim_end_matches('/').to_string() + "/"))
 }
 
-fn snapshot_id(updated_ms: i64) -> i64 {
-    let mix = (uuid::Uuid::new_v4().as_u128() as u64 & 0x3FF) as i64;
-    updated_ms.saturating_mul(1024).saturating_add(mix).max(1)
+fn snapshot_id(updated_ms: i64, taken: &HashSet<i64>) -> i64 {
+    for _ in 0..16 {
+        let mix = (uuid::Uuid::new_v4().as_u128() as u64 & 0x3FF) as i64;
+        let id = updated_ms.saturating_mul(1024).saturating_add(mix).max(1);
+        if !taken.contains(&id) {
+            return id;
+        }
+    }
+    loop {
+        let id = (uuid::Uuid::new_v4().as_u128() as u64 & i64::MAX as u64) as i64;
+        if id > 0 && !taken.contains(&id) {
+            return id;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::snapshot_id;
+
+    #[test]
+    fn snapshot_id_avoids_ids_already_in_the_log() {
+        let updated_ms = 1_700_000_000_000_i64;
+        let taken: HashSet<i64> = (0..1024)
+            .map(|bits| updated_ms.saturating_mul(1024).saturating_add(bits))
+            .collect();
+        let id = snapshot_id(updated_ms, &taken);
+        assert!(id > 0);
+        assert!(!taken.contains(&id), "reused snapshot id {id}");
+    }
 }

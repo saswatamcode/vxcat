@@ -17,6 +17,7 @@ use crate::iceberg::schema::IceType;
 use crate::iceberg::schema::PartitionField;
 use crate::iceberg::schema::PartitionSpec;
 use crate::iceberg::schema::SchemaModel;
+use crate::iceberg::schema::decimal_fixed_len;
 use crate::iceberg::schema::partitionable;
 use crate::model::ColumnRec;
 use crate::model::FileRec;
@@ -234,8 +235,8 @@ fn manifest_entry(
 struct PartSummary {
     contains_null: bool,
     contains_nan: bool,
-    lower: Option<Vec<u8>>,
-    upper: Option<Vec<u8>>,
+    lower: Option<PartVal>,
+    upper: Option<PartVal>,
     saw_value: bool,
 }
 
@@ -267,14 +268,11 @@ fn partition_record(
         });
         match &parsed {
             None => summaries[index].contains_null = true,
+            Some(value) if value.is_nan() => summaries[index].contains_nan = true,
             Some(value) => {
-                if value.is_nan() {
-                    summaries[index].contains_nan = true;
-                } else if let Some(bytes) = value.bound_bytes() {
-                    summaries[index].saw_value = true;
-                    tighten(&mut summaries[index].lower, &bytes, true);
-                    tighten(&mut summaries[index].upper, &bytes, false);
-                }
+                summaries[index].saw_value = true;
+                tighten_part(&mut summaries[index].lower, value, true);
+                tighten_part(&mut summaries[index].upper, value, false);
             }
         }
         fields.push((
@@ -285,19 +283,34 @@ fn partition_record(
     Ok(Value::Record(fields))
 }
 
-fn tighten(slot: &mut Option<Vec<u8>>, bytes: &[u8], lower: bool) {
-    match slot {
-        None => *slot = Some(bytes.to_vec()),
+fn tighten_part(slot: &mut Option<PartVal>, value: &PartVal, lower: bool) {
+    let replace = match slot {
+        None => true,
         Some(current) => {
-            let replace = if lower {
-                bytes < current.as_slice()
+            let ordering = partition_cmp(value, current);
+            if lower {
+                ordering.is_lt()
             } else {
-                bytes > current.as_slice()
-            };
-            if replace {
-                *slot = Some(bytes.to_vec());
+                ordering.is_gt()
             }
         }
+    };
+    if replace {
+        *slot = Some(value.clone());
+    }
+}
+
+/// Numeric and boolean order, not the little-endian byte order stored in the manifest.
+fn partition_cmp(left: &PartVal, right: &PartVal) -> std::cmp::Ordering {
+    match (left, right) {
+        (PartVal::Bool(left), PartVal::Bool(right)) => left.cmp(right),
+        (PartVal::Int(left), PartVal::Int(right)) => left.cmp(right),
+        (PartVal::Long(left), PartVal::Long(right)) => left.cmp(right),
+        (PartVal::Float(left), PartVal::Float(right)) => left.total_cmp(right),
+        (PartVal::Double(left), PartVal::Double(right)) => left.total_cmp(right),
+        (PartVal::String(left), PartVal::String(right)) => left.as_bytes().cmp(right.as_bytes()),
+        (PartVal::Decimal(left), PartVal::Decimal(right)) => left.cmp(right),
+        _ => std::cmp::Ordering::Equal,
     }
 }
 
@@ -309,7 +322,7 @@ enum PartVal {
     Float(f32),
     Double(f64),
     String(String),
-    Bytes(Vec<u8>),
+    Decimal(i128),
 }
 
 impl PartVal {
@@ -332,7 +345,7 @@ impl PartVal {
             Self::Float(value) => value.to_le_bytes().to_vec(),
             Self::Double(value) => value.to_le_bytes().to_vec(),
             Self::String(value) => value.as_bytes().to_vec(),
-            Self::Bytes(value) => value.clone(),
+            Self::Decimal(value) => minimal_i128(*value),
         })
     }
 }
@@ -356,7 +369,7 @@ fn parse_partition_value(ty: &IceType, raw: &str) -> Option<PartVal> {
         IceType::Time | IceType::Timestamp | IceType::Timestamptz => {
             parse_micros(raw).map(PartVal::Long)
         }
-        IceType::Decimal { scale, .. } => parse_decimal_unscaled(raw, *scale).map(PartVal::Bytes),
+        IceType::Decimal { scale, .. } => parse_decimal_unscaled(raw, *scale).map(PartVal::Decimal),
         _ => None,
     }
 }
@@ -390,7 +403,7 @@ fn parse_micros(raw: &str) -> Option<i64> {
     Some(parsed)
 }
 
-fn parse_decimal_unscaled(raw: &str, scale: i8) -> Option<Vec<u8>> {
+fn parse_decimal_unscaled(raw: &str, scale: i8) -> Option<i128> {
     let negative = raw.starts_with('-');
     let raw = raw.trim_start_matches(['+', '-']);
     let (whole, frac) = raw.split_once('.').unwrap_or((raw, ""));
@@ -412,7 +425,13 @@ fn parse_decimal_unscaled(raw: &str, scale: i8) -> Option<Vec<u8>> {
     if negative {
         value = -value;
     }
-    Some(minimal_i128(value))
+    Some(value)
+}
+
+fn sign_extended_be(value: i128, width: usize) -> Vec<u8> {
+    let bytes = value.to_be_bytes();
+    let width = width.min(bytes.len());
+    bytes[bytes.len() - width..].to_vec()
 }
 
 fn minimal_i128(value: i128) -> Vec<u8> {
@@ -441,9 +460,12 @@ fn partition_avro(ty: Option<&IceType>, value: Option<PartVal>) -> Value {
         PartVal::Float(value) => Value::Float(value),
         PartVal::Double(value) => Value::Double(value),
         PartVal::String(value) => Value::String(value),
-        PartVal::Bytes(value) => match ty {
-            Some(IceType::Decimal { .. }) => Value::Fixed(value.len(), value),
-            _ => Value::Bytes(value),
+        PartVal::Decimal(value) => match ty {
+            Some(IceType::Decimal { precision, .. }) => {
+                let width = decimal_fixed_len(*precision);
+                Value::Fixed(width, sign_extended_be(value, width))
+            }
+            _ => Value::Bytes(minimal_i128(value)),
         },
     };
     Value::Union(1, Box::new(inner))
@@ -476,8 +498,14 @@ fn manifest_list_entry(
                         Value::Boolean(summary.contains_null || !summary.saw_value),
                     ),
                     ("contains_nan", opt_bool(Some(summary.contains_nan))),
-                    ("lower_bound", opt_bytes(summary.lower.clone())),
-                    ("upper_bound", opt_bytes(summary.upper.clone())),
+                    (
+                        "lower_bound",
+                        opt_bytes(summary.lower.as_ref().and_then(PartVal::bound_bytes)),
+                    ),
+                    (
+                        "upper_bound",
+                        opt_bytes(summary.upper.as_ref().and_then(PartVal::bound_bytes)),
+                    ),
                 ])
             })
             .collect();
